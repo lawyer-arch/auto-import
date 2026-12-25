@@ -94,6 +94,8 @@ def total(country, price, year, month, cc, hp, fuel, rates, costs, on=None):
         ("prep", "Приёмка и подготовка", costs["prep_rub"]),
         ("commission", "Услуги компании", costs["commission_rub"]),
     ]
-    lines = [{"key": k, "label": l, "rub": round(v)} for k, l, v in lines if round(v)]
+    cur = {"CNY": "¥", "JPY": "¥", "KRW": "₩", "USD": "$", "EUR": "€", "AED": "AED"}[c["currency"]]
+    notes = {"car": f"{price:,.0f} {cur}", "local": f"{c['local']:,.0f} {cur}", "duty": f"{cu['duty'] / rates['EUR']:,.0f} €"}
+    lines = [{"key": k, "label": l, "rub": round(v), "note": notes.get(k, "").replace(",", " ")} for k, l, v in lines if round(v)]
     return {"total": sum(x["rub"] for x in lines), "lines": lines, "age_group": group,
-            "currency": c["currency"], "rate": rate, "date": on.isoformat(), "sanctioned": sanction}
+            "currency": c["currency"], "rate": rate, "eur": rates["EUR"], "date": on.isoformat(), "sanctioned": sanction}

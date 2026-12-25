@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from . import db, importer, notify, rates, settings
+from . import art, db, importer, notify, rates, settings
 from .calc import total
 
 log = logging.getLogger("site")
@@ -71,12 +71,12 @@ ALIAS = {"киа": "kia", "хендай": "hyundai", "хундай": "hyundai", 
          "чанган": "changan", "зикр": "zeekr", "лисян": "li auto", "камри": "camry", "спортейдж": "sportage", "соренто": "sorento",
          "туссан": "tucson", "монжаро": "monjaro", "фрид": "freed", "приус": "prius", "джимни": "jimny", "карнивал": "carnival"}
 RANGE = {"price": "total_rub", "year": "year", "month": "month", "cc": "engine_cc", "hp": "power_hp"}
-EQ = ("brand", "model", "fuel", "transmission", "drive", "body", "source", "grade", "auction_date", "color")
+EQ = ("brand", "model", "fuel", "transmission", "drive", "body", "source", "grade", "auction_date", "color", "platform", "city", "auction")
 SORT = {"new": "added_at DESC", "cheap": "total_rub", "expensive": "total_rub DESC NULLS LAST", "year_new": "year DESC NULLS LAST, month DESC NULLS LAST",
         "year_old": "year, month", "mileage": "mileage_km", "auction_soon": "auction_date", "auction_late": "auction_date DESC NULLS LAST"}
 FLAGS = ("no_accident", "warranty", "no_lien")
 CARD = ("id,source,country,brand,model,trim,year,month,mileage_km,price,prev_price,engine_cc,power_hp,fuel,transmission,drive,body,"
-        "no_accident,owners,images,kind,auction,auction_date,grade,sold_price,sanctioned,total_rub,cheaper_pct,active,added_at").split(",")
+        "no_accident,owners,images,kind,platform,auction,auction_date,grade,sold_price,sanctioned,total_rub,cheaper_pct,active,added_at").split(",")
 
 
 def where(q, kinds=("offer", "auction", "fixed")):
@@ -184,6 +184,7 @@ def lot(lot_id: str):
 
 
 META_TTL = 60
+FACETS = ("body", "fuel", "transmission", "drive", "color", "seats", "grade", "auction", "city", "source")
 meta_cache: dict[tuple, tuple] = {}
 
 
@@ -206,14 +207,21 @@ def read_meta(country, kind):
     with db.connect() as con:
         models = con.execute(f"SELECT brand, model, count(*) n FROM lots WHERE {w} GROUP BY 1,2 ORDER BY 1,2", a).fetchall()
         dates = con.execute(f"SELECT auction_date d, count(*) n FROM lots WHERE {w} AND kind='auction' GROUP BY 1 ORDER BY 1", a).fetchall()
-        vals = {k: [r["v"] for r in con.execute(f"SELECT DISTINCT {k} v FROM lots WHERE {w} AND {k} IS NOT NULL ORDER BY 1", a)]
-                for k in ("body", "source", "grade", "color")}
+        # все списки фильтров одним проходом по таблице
+        sets = ",".join(f"({k})" for k in FACETS)
+        facets = {k: [] for k in FACETS}
+        for x in con.execute(f"SELECT {','.join(FACETS)}, GROUPING({','.join(FACETS)}) g, count(*) n FROM lots WHERE {w} "
+                             f"GROUP BY GROUPING SETS({sets}) ORDER BY n DESC", a):
+            k = next(k for i, k in enumerate(FACETS) if not x["g"] >> (len(FACETS) - 1 - i) & 1)
+            if x[k] is not None:
+                facets[k].append([x[k], x["n"]])
+        plat = con.execute("SELECT country, platform, count(*) n FROM lots WHERE active=1 AND kind!='sold' AND platform IS NOT NULL GROUP BY 1,2 ORDER BY 1,2").fetchall()
         by_c = {r["country"]: r["n"] for r in con.execute("SELECT country, count(*) n FROM lots WHERE active=1 AND kind!='sold' GROUP BY 1")}
         fresh = con.execute(f"SELECT count(*) n FROM lots WHERE {w} AND added_at>=%s", [*a, time.time() - 86400]).fetchone()["n"]
     brands = defaultdict(dict)
     for m in models:
         brands[m["brand"]][m["model"]] = m["n"]
-    return {"brands": brands, "dates": [dict(d) for d in dates], "countries": by_c, "fresh": fresh, **vals}
+    return {"brands": brands, "dates": [dict(d) for d in dates], "countries": by_c, "fresh": fresh, "facets": facets, "platforms": plat}
 
 
 @app.get("/api/suggest")
@@ -223,6 +231,26 @@ def suggest(q: str = Query("", max_length=60)):
     w, a = where({"q": q})
     with db.connect() as con:
         return [dict(r) for r in con.execute(f"SELECT brand, model, count(*) n FROM lots WHERE {w} GROUP BY 1,2 ORDER BY 3 DESC LIMIT 8", a)]
+
+
+# ---------- справочник Авто.ру: марки, модели, модификации ----------
+@app.get("/api/ref/marks")
+def ref_marks():
+    with db.connect() as con:
+        return [r["mark"] for r in con.execute("SELECT DISTINCT mark FROM ref_mods ORDER BY mark")]
+
+
+@app.get("/api/ref/models")
+def ref_models(mark: str = Query(max_length=80)):
+    with db.connect() as con:
+        return [r["model"] for r in con.execute("SELECT DISTINCT model FROM ref_mods WHERE lower(mark)=lower(%s) ORDER BY model", (mark,))]
+
+
+@app.get("/api/ref/mods")
+def ref_mods(mark: str = Query(max_length=80), model: str = Query(max_length=80), since: int = Query(0, ge=0, le=2100)):
+    with db.connect() as con:
+        return con.execute("SELECT gen, name, body_name, y1, y2, cc, hp, fuel FROM ref_mods WHERE mark=%s AND model=%s AND coalesce(y2,9999)>=%s "
+                           "ORDER BY y1 DESC, gen, body_name, name", (mark, model, since)).fetchall()
 
 
 @app.get("/api/stats")
@@ -389,18 +417,38 @@ def base_url(request):
     return settings.SITE_URL or str(request.base_url).rstrip("/")
 
 
+SOCIAL = {"max": "MAX", "whatsapp": "WhatsApp", "telegram": "Telegram", "vk": "ВКонтакте"}
+
+
+def tel(p):
+    return "+" + re.sub(r"\D", "", p)
+
+
+def soc_html():
+    return "".join(f'<a class="soc" href="{esc(u)}" target="_blank" rel="noopener" aria-label="{SOCIAL.get(k, k)}"><img src="/static/img/{k}.svg" alt="" width="32" height="32"></a>'
+                   for k, u in SITE["social"].items() if u and k in SOCIAL)
+
+
+def qr_html():
+    names = {"max": "MAX", "vk": "VK", "telegram": "Telegram"}
+    return "".join(f'<a class="qr" href="{esc(SITE["social"][k])}" target="_blank" rel="noopener"><span><img src="/qr/{k}.svg" alt="QR-код {n}"></span>{n}</a>'
+                   for k, n in names.items() if SITE["social"].get(k))
+
+
 def shell(name, title, desc, head="", body=""):
     t = (settings.STATIC / name).read_text(encoding="utf-8")
-    s = SITE["legal"]
-    rep = {"title": esc(title), "desc": esc(desc), "brand": esc(SITE["brand"]), "phone": esc(SITE["phone"]),
-           "tel": "+" + re.sub(r"\D", "", SITE["phone"]), "email": esc(SITE["email"]), "offices": "<br>".join(map(esc, SITE["offices"])),
+    s, phones = SITE["legal"], [p for p in (SITE["phone"], SITE.get("phone2")) if p]
+    b1, b2 = SITE.get("brand_parts") or [SITE["brand"], ""]
+    m = SITE["manager"]
+    rep = {"title": esc(title), "desc": esc(desc), "brand": esc(SITE["brand"]), "brand1": esc(b1), "brand2": esc(b2), "phone": esc(SITE["phone"]),
+           "tel": tel(SITE["phone"]), "phones": "".join(f'<a class="tel" href="tel:{tel(p)}">{esc(p)}</a>' for p in phones), "email": esc(SITE["email"]),
+           "offices": "".join(f"<p>{esc(o)}</p>".replace("\n", "<br>") for o in SITE["offices"]), "soc": soc_html(), "qrs": qr_html(),
+           "hero": esc(SITE["hero"]), "manager": esc(m["name"]), "role": esc(m["role"]), "badge": esc(m["badge"]), "mphoto": esc(m["photo"] or "/static/img/person.svg"),
            "legal": esc(f'{s["name"]}, ИНН {s["inn"]}, ОГРН {s["ogrn"]}'), "year": str(date.today().year),
-           "demo": '<div class="demo">Демонстрация: машины, цены и контакты вымышленные</div>' if SITE.get("demo") else "",
-           "header": (settings.STATIC / "_header.html").read_text(encoding="utf-8"),
-           "footer": (settings.STATIC / "_footer.html").read_text(encoding="utf-8"), "head": head, "body": body}
-    for part in ("header", "footer"):
-        t = t.replace("{{%s}}" % part, rep.pop(part))
-    t = re.sub(r"\{\{(\w+)\}\}", lambda m: rep.get(m[1], ""), t)
+           "demo": "Демонстрация: машины, цены, контакты и фото вымышленные." if SITE.get("demo") else "", "head": head, "body": body}
+    for part in ("header", "footer", "sprite"):
+        t = t.replace("{{%s}}" % part, (settings.STATIC / f"_{part}.html").read_text(encoding="utf-8"))
+    t = re.sub(r"\{\{(\w+)\}\}", lambda x: rep.get(x[1], ""), t)
     return HTMLResponse(t)
 
 
@@ -425,6 +473,9 @@ def catalog(view: str = "", lot: str = ""):
               "check": "Проверка истории и даты выпуска", "favorites": "Избранное", "compare": "Сравнение"}
     if view not in titles:
         raise HTTPException(404)
+    if view in ("auctions", "fixed", "compare"):
+        kind = {"auctions": "?country=japan&kind=auction&sort=auction_soon", "fixed": "?country=japan&kind=fixed", "compare": ""}[view]
+        return RedirectResponse("/catalog" + kind)
     if lot:
         return RedirectResponse(f"/cars/{lot}" if re.fullmatch(r"[\w-]+", lot) else "/catalog")
     return shell("catalog.html", f'{titles[view]} — {SITE["brand"]}', "Автомобили из Китая, Кореи и Японии: фильтры, расчёт под ключ, доставка в ваш город.")
@@ -498,21 +549,10 @@ def sitemap(request: Request):
 
 @app.get("/demo/{name}.svg")
 def demo_svg(name: str):
-    m = re.fullmatch(r"(suv|sedan|wagon|minivan|hatchback)-([0-9a-f]{6})-([0-3])", name)
+    m = re.fullmatch(r"(suv|sedan|wagon|minivan|hatchback)-([0-9a-f]{6})-([0-9])", name)
     if not m:
         raise HTTPException(404)
-    body, col, v = m[1], m[2], int(m[3])
-    roof = {"suv": "M90 170 L130 105 Q138 95 155 95 L265 95 Q280 95 290 108 L325 165", "sedan": "M110 172 L160 118 Q170 108 185 108 L245 108 Q260 108 272 120 L318 168",
-            "wagon": "M95 172 L145 115 Q152 107 170 107 L290 107 Q305 107 312 120 L332 168", "minivan": "M70 172 L118 92 Q124 84 140 84 L305 84 Q320 84 326 98 L338 168",
-            "hatchback": "M105 172 L150 110 Q158 100 175 100 L270 100 Q288 100 300 118 L322 168"}[body]
-    bg = ["dfe7e5", "e8e3da", "d9e0e8", "e6e6e6"][v]
-    flip = ' transform="translate(400 0) scale(-1 1)"' if v % 2 else ""
-    s = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260"><rect width="400" height="260" fill="#{bg}"/><rect y="212" width="400" height="48" fill="#0002"/>
-<g{flip}><path d="{roof} Z" fill="#{col}"/><path d="{roof} Z" fill="#13262a" opacity=".78" transform="translate(21 13) scale(.9)"/><rect x="205" y="95" width="9" height="75" fill="#{col}"/>
-<path d="M42 208 Q36 172 62 168 L335 162 Q366 166 366 208 Z" fill="#{col}"/><path d="M42 196 H366" stroke="#0003" stroke-width="3"/><rect x="44" y="176" width="26" height="9" rx="4" fill="#fff6cf"/><rect x="346" y="176" width="18" height="10" rx="3" fill="#c8443c"/>
-<g fill="#1b1f22"><circle cx="110" cy="208" r="29"/><circle cx="296" cy="208" r="29"/></g><g fill="#c3cacc"><circle cx="110" cy="208" r="16"/><circle cx="296" cy="208" r="16"/></g></g>
-<text x="200" y="36" text-anchor="middle" font-family="sans-serif" font-size="15" fill="#0008">Тестовая машина, фото {v + 1}</text></svg>'''
-    return Response(s, media_type="image/svg+xml", headers={"Cache-Control": "max-age=86400"})
+    return Response(art.photo(m[1], "#" + m[2], int(m[3])), media_type="image/svg+xml", headers={"Cache-Control": "max-age=86400"})
 
 
 @app.get("/qr/{name}.svg")

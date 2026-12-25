@@ -1,15 +1,42 @@
 {
- "brand": "Ваш Бренд Авто",
- "tagline": "Автомобили из Азии, США, ОАЭ и Европы с понятной ценой",
+ "brand": "GURT AUTO",
+ "tagline": "импорт авто и мототехники с доставкой по всей России",
  "demo": true,
  "phone": "+7 000 000-00-00",
- "phone2": "",
+ "phone2": "+7 000 000-00-01",
  "email": "info@example.ru",
- "offices": ["г. Ваш город, ул. Примерная, 1"],
- "legal": {"name": "ООО «Ваша компания»", "inn": "0000000000", "ogrn": "0000000000000"},
- "manager": {"name": "Имя менеджера", "role": "ответит лично"},
+ "offices": [
+  "г. Ваш город,\nул. Примерная, 1",
+  "Второй офис,\nул. Образцовая, 2"
+ ],
+ "legal": {
+  "name": "ООО «Ваша компания»",
+  "inn": "0000000000",
+  "ogrn": "0000000000000"
+ },
+ "manager": {
+  "name": "Имя Фамилия",
+  "role": "ответит лично",
+  "badge": "Лично на каждой выдаче",
+  "photo": ""
+ },
  "since": 2026,
- "social": {"max": "", "telegram": "", "whatsapp": "", "vk": ""},
+ "social": {
+  "max": "https://example.com/max",
+  "whatsapp": "https://example.com/whatsapp",
+  "telegram": "https://example.com/telegram",
+  "vk": "https://example.com/vk"
+ },
  "reviews": [],
- "services": {"parts": true, "tradein": true, "russia": true}
+ "services": {
+  "parts": true,
+  "tradein": true,
+  "russia": true
+ },
+ "brand_parts": [
+  "GURT",
+  " AUTO"
+ ],
+ "hero": "/static/img/hero.svg",
+ "reviews_url": ""
 }

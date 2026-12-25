@@ -49,6 +49,7 @@ def generate(n, seed=7):
                "images": [f"/demo/{body}-{COLORS[color]}-{v}.svg" for v in range(4)]}
         if fuel in ("electric", "erev"):
             lot |= {"battery_kwh": r.choice([42, 60, 77, 100]), "range_km": r.choice([420, 560, 700, 1100])}
+        lot["platform"] = {"china": r.choice(["Площадка А", "Площадка Б"]), "korea": "Площадка К"}.get(c)
         if c == "japan":
             kind = r.choices(["auction", "sold", "fixed"], [5, 4, 1])[0]
             day = today + timedelta(days=r.randint(0, 9)) if kind == "auction" else today - timedelta(days=r.randint(1, 90))

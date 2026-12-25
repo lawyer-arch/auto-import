@@ -314,3 +314,28 @@ def test_removal_on_stale_statistics(schema):
         con.execute("SET LOCAL statement_timeout = '15s'")
         importer.run(con, seed.generate(4000), "demo")
         assert importer.run(con, seed.generate(3000), "demo")["removed"] == 1000
+
+
+@pytest.mark.parametrize("name,want", [
+    ("320d xDrive 2.0d AT (190 л.с.) 4WD", (2000, 190, "diesel", "at", "awd")), ("2.0 MT (155 л.с.)", (2000, 155, "petrol", "mt", None)),
+    ("Long 2.5hyb CVT (218 л.с.)", (2500, 218, "hybrid", "cvt", None)), ("77.4 kWh Electro AT (239 кВт) 4WD", (None, 325, "electric", "single", "awd")),
+    ("Electro AT (15 кВт)", (None, 20, "electric", "single", None)), ("1.4 TFSI 1.4 AMT (150 л.с.)", (1400, 150, "petrol", "dct", None))])
+def test_ref_name(name, want):
+    from app import refs
+    assert tuple(refs.parse_name(name).values()) == want
+
+
+def test_ref_catalog(c, tmp_path):
+    from app import refs
+    mod = '<modification name="2.0 AT (150 л.с.)" id="1"><body_type>Седан</body_type><years>{}</years><complectations><complectation id="2">Lux</complectation></complectations></modification>'
+    f = tmp_path / "r.xml"
+    f.write_text('<catalog><mark name="Kia" id="1"><folder name="K5, III" id="2"><model id="3">K5_CODE</model>' + mod.format("2019 - по н.в.")
+                 + '</folder><folder name="K5" id="4"><model id="3">K5_CODE</model>' + mod.format("2000 - 2004") + '</folder></mark></catalog>')
+    assert refs.store(str(f)) == 2
+    assert c.get("/api/ref/marks").json() == ["Kia"] and c.get("/api/ref/models?mark=kia").json() == ["K5"]
+    got = c.get("/api/ref/mods?mark=Kia&model=K5&since=2010").json()
+    assert [(m["gen"], m["y1"], m["y2"], m["cc"], m["hp"]) for m in got] == [("III", 2019, None, 2000, 150)]
+    f.write_text("<catalog></catalog>")
+    with pytest.raises(ValueError):
+        refs.store(str(f))
+    assert c.get("/api/ref/marks").json() == ["Kia"]  # прежний справочник цел
