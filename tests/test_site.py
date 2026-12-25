@@ -1,5 +1,7 @@
-import json
+import json, os, threading, time, uuid
 from datetime import date
+
+import psycopg
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,13 +12,31 @@ ON = date(2026, 12, 25)
 R = {"EUR": 100.0, "CNY": 12.0, "KRW": 0.06, "JPY": 0.5, "USD": 80.0, "AED": 22.0}
 
 
+# отдельная база: тесты создают в ней временные схемы и рабочие данные не трогают
+TEST_DB = os.getenv("TEST_DATABASE_URL") or settings.DATABASE_URL.replace("/auto_import?", "/auto_import_test?")
+
+
 @pytest.fixture
-def c(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "DB_PATH", tmp_path / "t.db")
+def schema(monkeypatch):
+    assert "test" in psycopg.conninfo.conninfo_to_dict(TEST_DB)["dbname"], "TEST_DATABASE_URL должен вести в базу с test в имени"
+    name = "t_" + uuid.uuid4().hex
+    with psycopg.connect(TEST_DB, autocommit=True) as con:
+        con.execute(f"CREATE SCHEMA {name}")
+    db.close()
+    monkeypatch.setattr(settings, "DATABASE_URL", psycopg.conninfo.make_conninfo(TEST_DB, options=f"-csearch_path={name},public -csynchronous_commit=off"))
+    yield name
+    db.close()
+    with psycopg.connect(TEST_DB, autocommit=True) as con:
+        con.execute(f"DROP SCHEMA {name} CASCADE")
+
+
+@pytest.fixture
+def c(schema, monkeypatch):
     monkeypatch.setattr(settings, "ADMIN_TOKEN", "secret")
     monkeypatch.setattr(rates, "refresh", lambda *a: False)
     monkeypatch.setattr(notify, "send", lambda *a: None)
     main.hits.clear()
+    main.meta_cache.clear()
     db.init()
     with db.connect() as con:
         importer.run(con, seed.generate(200), "demo")
@@ -199,3 +219,98 @@ def test_car_page(c):
     assert r.status_code == 200 and "<script>alert" not in r.text and "schema.org" in r.text
     assert "s1-1" in c.get("/sitemap.xml").text and "demo-" not in c.get("/sitemap.xml").text
     assert c.get("/cars/none").status_code == 404 and c.get("/catalog/none").status_code == 404
+
+
+# --- PostgreSQL ---
+def test_order_saved_during_import(c):
+    """Заявка должна сохраниться, пока идёт незавершённый импорт."""
+    with db.connect() as con:
+        importer.run(con, seed.generate(300, seed=2), "demo")  # транзакция ещё открыта
+        t = time.monotonic()
+        assert c.post("/api/orders", json=ORDER).json() == {"ok": True}
+        assert c.get("/api/lots").status_code == 200
+        assert time.monotonic() - t < 3
+        con.rollback()
+    assert len(c.get("/api/admin/summary", headers=ADM).json()["orders"]) == 1
+
+
+def test_parallel_imports(c):
+    res = []
+    ts = [threading.Thread(target=lambda n=n: res.append(send(c, [ROW | {"price": n}]).status_code)) for n in range(100, 106)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert res == [200] * 6 and len(c.get("/api/lots/s1-1").json()["history"]) == 6
+
+
+def test_failed_import_rolls_back(c, monkeypatch):
+    before = c.get("/api/lots").json()["total"]
+    with pytest.raises(RuntimeError):
+        with db.connect() as con:
+            importer.run(con, [ROW], "demo")
+            raise RuntimeError
+    assert c.get("/api/lots").json()["total"] == before
+
+
+def test_duplicate_ids_last_wins(c):
+    assert send(c, [ROW, ROW | {"price": 5}]).json()["loaded"] == 1
+    assert c.get("/api/lots/s1-1").json()["price"] == 5
+
+
+def test_types_and_nulls(c):
+    send(c, [ROW | {"id": "n", "price": "", "kind": "auction", "auction_date": "2027-01-12", "options": "hud", "images": ""}])
+    d = c.get("/api/lots/s1-n").json()
+    assert d["auction_date"] == "2027-01-12" and d["options"] == ["hud"] and d["images"] == [] and d["total_rub"] is None and "search" not in d
+    for s in ("cheap", "expensive"):  # машины без цены всегда в конце
+        assert c.get(f"/api/lots?sort={s}&per_page=1").json()["lots"][0]["total_rub"]
+    assert c.get("/api/lots?auction_date=2027-01-12&source=s1").json()["total"] == 1
+    assert c.get("/api/lots?auction_date=abc").status_code == 422
+    for bad in ({"price": "nan"}, {"mileage_km": 10**12}, {"trim": "a\x00b"}, {"auction_date": "12.01.2027"}):
+        assert send(c, [ROW | bad]).json()["rejected"] == 1, bad
+    assert c.post("/api/orders", json=ORDER | {"name": "a\x00"}).status_code == 422
+    assert c.get("/api/lots?q=%00").status_code == 422
+
+
+def test_db_down(c, monkeypatch):
+    db.close()
+    monkeypatch.setattr(db, "POOL_TIMEOUT", 1)
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://app@/x?host=/nonexistent")
+    assert c.get("/api/lots").status_code == 503
+
+
+def test_migration(schema, tmp_path):
+    import sqlite3
+    from app import migrate_sqlite as m
+    f = tmp_path / "old.db"
+    old = sqlite3.connect(f)
+    old.executescript(m.OLD_SCHEMA_FOR_TESTS)
+    old.execute("INSERT INTO lots(id,source,country,brand,model,year,price,options,images,kind,active,added_at,updated_at,auction_date) "
+                "VALUES('a-1','a','japan','Honda','Freed',2022,5.5,'[\"hud\"]','[\"/x.jpg\"]','auction',1,100,200,'2026-12-30')")
+    old.execute("INSERT INTO orders VALUES(7,1,'Имя','+7','текст','k','a-1','/',1,'work','заметка')")
+    old.execute("INSERT INTO price_history VALUES('a-1',100,6.0)")
+    old.execute("INSERT INTO kv VALUES('costs','{\"x\": 1}')")
+    old.commit()
+    db.init()
+    assert m.run(f) == {"lots": 1, "price_history": 1, "orders": 1, "kv": 1}
+    with db.connect() as con:
+        x = con.execute("SELECT * FROM lots").fetchone()
+        assert x["options"] == ["hud"] and x["price"] == 5.5 and x["auction_date"] == date(2026, 12, 30)
+        assert con.execute("SELECT status FROM orders WHERE id=7").fetchone()["status"] == "work"
+        assert con.execute("INSERT INTO orders(at,phone) VALUES(1,'1') RETURNING id").fetchone()["id"] == 8
+        assert db.kv_get(con, "costs") == {"x": 1}
+    with pytest.raises(SystemExit):  # повторный запуск не затирает данные
+        m.run(f)
+
+
+def test_meta_cache_reset_by_import(c):
+    assert "Kia" in c.get("/api/meta?country=korea").json()["brands"]
+    send(c, [ROW | {"brand": "Новая"}])
+    assert "Новая" in c.get("/api/meta?country=korea").json()["brands"]
+    assert c.get("/api/meta?country=mars").status_code == 422
+
+
+def test_removal_on_stale_statistics(schema):
+    """Вставка и снятие с показа в одной базе без ANALYZE: раньше план вырождался в перебор всех пар."""
+    db.init()
+    with db.connect() as con:
+        con.execute("SET LOCAL statement_timeout = '15s'")
+        importer.run(con, seed.generate(4000), "demo")
+        assert importer.run(con, seed.generate(3000), "demo")["removed"] == 1000

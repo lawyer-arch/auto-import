@@ -4,10 +4,11 @@ from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from urllib.parse import urlencode
 
-import segno
+import psycopg, segno
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from . import db, importer, notify, rates, settings
@@ -33,6 +34,7 @@ async def lifespan(_):
     task = asyncio.create_task(rates_loop())
     yield
     task.cancel()
+    await asyncio.to_thread(db.close)
 
 
 app = FastAPI(title="Каталог автомобилей", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -49,6 +51,18 @@ async def headers(request, call_next):
     return r
 
 
+@app.exception_handler(psycopg.DataError)
+def bad_data(_, e):
+    log.warning("база отклонила значение: %s", type(e).__name__)
+    return JSONResponse({"detail": "Недопустимое значение"}, 422)
+
+
+@app.exception_handler(psycopg.OperationalError)
+def db_down(_, e):  # сюда же попадает PoolTimeout
+    log.error("база недоступна: %s", type(e).__name__)
+    return JSONResponse({"detail": "Сервис временно недоступен. Попробуйте через минуту"}, 503)
+
+
 # ---------- поиск ----------
 ALIAS = {"киа": "kia", "хендай": "hyundai", "хундай": "hyundai", "хёндэ": "hyundai", "хендэ": "hyundai", "генезис": "genesis",
          "мерседес": "mercedes", "бмв": "bmw", "ауди": "audi", "тойота": "toyota", "лексус": "lexus", "ниссан": "nissan",
@@ -58,9 +72,8 @@ ALIAS = {"киа": "kia", "хендай": "hyundai", "хундай": "hyundai", 
          "туссан": "tucson", "монжаро": "monjaro", "фрид": "freed", "приус": "prius", "джимни": "jimny", "карнивал": "carnival"}
 RANGE = {"price": "total_rub", "year": "year", "month": "month", "cc": "engine_cc", "hp": "power_hp"}
 EQ = ("brand", "model", "fuel", "transmission", "drive", "body", "source", "grade", "auction_date", "color")
-SORT = {"new": "added_at DESC", "cheap": "total_rub IS NULL, total_rub", "expensive": "total_rub DESC", "year_new": "year DESC, month DESC",
-        "year_old": "year, month", "mileage": "mileage_km IS NULL, mileage_km", "auction_soon": "auction_date IS NULL, auction_date",
-        "auction_late": "auction_date DESC"}
+SORT = {"new": "added_at DESC", "cheap": "total_rub", "expensive": "total_rub DESC NULLS LAST", "year_new": "year DESC NULLS LAST, month DESC NULLS LAST",
+        "year_old": "year, month", "mileage": "mileage_km", "auction_soon": "auction_date", "auction_late": "auction_date DESC NULLS LAST"}
 FLAGS = ("no_accident", "warranty", "no_lien")
 CARD = ("id,source,country,brand,model,trim,year,month,mileage_km,price,prev_price,engine_cc,power_hp,fuel,transmission,drive,body,"
         "no_accident,owners,images,kind,auction,auction_date,grade,sold_price,sanctioned,total_rub,cheaper_pct,active,added_at").split(",")
@@ -68,7 +81,7 @@ CARD = ("id,source,country,brand,model,trim,year,month,mileage_km,price,prev_pri
 
 def where(q, kinds=("offer", "auction", "fixed")):
     """Условия из параметров запроса. Имена столбцов только из белых списков, значения — параметрами."""
-    w, a = ["active=1", f"kind IN ({','.join('?' * len(kinds))})"], list(kinds)
+    w, a = ["active=1", "kind=ANY(%s)"], [list(kinds)]
 
     def num(key):
         v = q.get(key)
@@ -87,24 +100,29 @@ def where(q, kinds=("offer", "auction", "fixed")):
         a.extend(args)
 
     if q.get("country"):
-        add("country=?", q["country"])
+        add("country=%s", q["country"])
     if q.get("kind"):
-        add("kind=?", q["kind"])
+        add("kind=%s", q["kind"])
     for k in EQ:
         if q.get(k):
             vals = q[k].split("~")[:20]
-            add(f"{k} IN ({','.join('?' * len(vals))})", *vals)
+            if k == "auction_date":
+                try:
+                    vals = [date.fromisoformat(v) for v in vals]
+                except ValueError:
+                    raise HTTPException(422, "auction_date: нужна дата ГГГГ-ММ-ДД")
+            add(f"{k}=ANY(%s)", vals)
     for k, col in RANGE.items():
         if (v := num(k + "_min")) is not None:
-            add(f"{col}>=?", v)
+            add(f"{col}>=%s", v)
         if (v := num(k + "_max")) is not None:
-            add(f"{col}<=?", v)
-    for k, sql in (("mileage_max", "mileage_km<=?"), ("owners_max", "owners<=?"), ("seats_min", "seats>=?"),
-                   ("range_min", "range_km>=?"), ("battery_min", "battery_kwh>=?"), ("cheaper_min", "cheaper_pct>=?")):
+            add(f"{col}<=%s", v)
+    for k, sql in (("mileage_max", "mileage_km<=%s"), ("owners_max", "owners<=%s"), ("seats_min", "seats>=%s"),
+                   ("range_min", "range_km>=%s"), ("battery_min", "battery_kwh>=%s"), ("cheaper_min", "cheaper_pct>=%s")):
         if (v := num(k)) is not None:
             add(sql, v)
     if (v := num("fresh_days")) is not None:
-        add("added_at>=?", time.time() - v * 86400)
+        add("added_at>=%s", time.time() - v * 86400)
     for k in FLAGS:
         if q.get(k) == "1":
             w.append(f"{k}=1")
@@ -116,22 +134,22 @@ def where(q, kinds=("offer", "auction", "fixed")):
         # NULL в engine_cc у электромобиля не должен отсечь строку
         w.append("((fuel IN ('electric','erev') AND power_hp<=80) OR (fuel NOT IN ('electric','erev') AND power_hp<=160 AND engine_cc<=3000))")
     if q.get("sanctioned") in ("0", "1"):
-        add("sanctioned=?", int(q["sanctioned"]))
+        add("sanctioned=%s", int(q["sanctioned"]))
     for o in [x for x in (q.get("options") or "").split("~") if x][:15]:
-        add("EXISTS(SELECT 1 FROM json_each(lots.options) WHERE value=?)", o)
+        add("options @> %s", Jsonb([o]))
     if q.get("ids") is not None:
         ids = [x for x in q["ids"].split("~") if x][:200]
         w[0] = "1=1"  # в избранном видны и снятые с продажи
-        add(f"id IN ({','.join('?' * len(ids))})", *ids)
+        add("id=ANY(%s)", ids)
     for word in (q.get("q") or "").lower().split()[:6]:
         word = ALIAS.get(word, word).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        add("(brand||' '||model||' '||coalesce(trim,'')||' '||year||' '||id) LIKE ? ESCAPE '\\'", f"%{word}%")
+        add("search LIKE %s", f"%{word}%")
     return " AND ".join(w), a
 
 
 def card(row):
     d = {k: row[k] for k in CARD}
-    imgs = json.loads(d.pop("images") or "[]")
+    imgs = d.pop("images") or []
     return d | {"image": imgs[0] if imgs else None}
 
 
@@ -141,8 +159,8 @@ def lots(request: Request, page: int = Query(1, ge=1, le=10000), per_page: int =
     kinds = ("offer", "auction", "fixed", "sold") if q.get("ids") is not None else ("offer", "auction", "fixed")
     w, a = where(q, kinds)
     with db.connect() as con:
-        n = con.execute(f"SELECT count(*) FROM lots WHERE {w}", a).fetchone()[0]
-        rows = con.execute(f"SELECT {','.join(CARD)} FROM lots WHERE {w} ORDER BY {SORT.get(sort, SORT['new'])}, id LIMIT ? OFFSET ?",
+        n = con.execute(f"SELECT count(*) n FROM lots WHERE {w}", a).fetchone()["n"]
+        rows = con.execute(f"SELECT {','.join(CARD)} FROM lots WHERE {w} ORDER BY {SORT.get(sort, SORT['new'])}, id LIMIT %s OFFSET %s",
                            [*a, per_page, (page - 1) * per_page]).fetchall()
     return {"total": n, "page": page, "pages": -(-n // per_page), "lots": [card(x) for x in rows]}
 
@@ -150,22 +168,37 @@ def lots(request: Request, page: int = Query(1, ge=1, le=10000), per_page: int =
 @app.get("/api/lots/{lot_id}")
 def lot(lot_id: str):
     with db.connect() as con:
-        x = con.execute("SELECT * FROM lots WHERE id=?", (lot_id,)).fetchone()
+        x = con.execute("SELECT * FROM lots WHERE id=%s", (lot_id,)).fetchone()
         if not x:
             raise HTTPException(404, "Машина не найдена")
         r = db.rates(con)
         calc = db.lot_total(x, r, db.costs(con))
-        hist = con.execute("SELECT at, price FROM price_history WHERE lot_id=? ORDER BY at, rowid", (lot_id,)).fetchall()
+        hist = con.execute("SELECT at, price FROM price_history WHERE lot_id=%s ORDER BY id", (lot_id,)).fetchall()
         sim = con.execute(
-            f"SELECT {','.join(CARD)} FROM lots WHERE active=1 AND kind!='sold' AND id!=? AND country=? AND (brand=? OR body=?) "
-            "ORDER BY (brand=? AND model=?) DESC, abs(coalesce(total_rub,0)-?) LIMIT 4",
+            f"SELECT {','.join(CARD)} FROM lots WHERE active=1 AND kind!='sold' AND id!=%s AND country=%s AND (brand=%s OR body=%s) "
+            "ORDER BY (brand=%s AND model=%s) DESC, abs(coalesce(total_rub,0)-%s) LIMIT 4",
             (lot_id, x["country"], x["brand"], x["body"], x["brand"], x["model"], x["total_rub"] or 0)).fetchall()
-    d = dict(x) | {"images": json.loads(x["images"] or "[]"), "options": json.loads(x["options"] or "[]")}
+    x.pop("search")
+    d = x | {"images": x["images"] or [], "options": x["options"] or []}
     return d | {"calc": calc, "rates_date": r["date"], "history": [dict(h) for h in hist], "similar": [card(s) for s in sim]}
+
+
+META_TTL = 60
+meta_cache: dict[tuple, tuple] = {}
 
 
 @app.get("/api/meta")
 def meta(country: str = "", kind: str = ""):
+    """Ответ общий для всех посетителей, а на большом каталоге считается долго: держим минуту в памяти."""
+    if country and country not in importer.ENUM["country"] or kind and kind not in importer.ENUM["kind"]:
+        raise HTTPException(422, "Неизвестная страна или раздел")
+    hit = meta_cache.get((country, kind))
+    if not hit or time.monotonic() - hit[0] > META_TTL:
+        hit = meta_cache[country, kind] = (time.monotonic(), read_meta(country, kind))
+    return hit[1]
+
+
+def read_meta(country, kind):
     if kind == "sold":
         w, a = where({"country": country}, ("sold",))
     else:
@@ -173,10 +206,10 @@ def meta(country: str = "", kind: str = ""):
     with db.connect() as con:
         models = con.execute(f"SELECT brand, model, count(*) n FROM lots WHERE {w} GROUP BY 1,2 ORDER BY 1,2", a).fetchall()
         dates = con.execute(f"SELECT auction_date d, count(*) n FROM lots WHERE {w} AND kind='auction' GROUP BY 1 ORDER BY 1", a).fetchall()
-        vals = {k: [r[0] for r in con.execute(f"SELECT DISTINCT {k} FROM lots WHERE {w} AND {k} IS NOT NULL ORDER BY 1", a)]
+        vals = {k: [r["v"] for r in con.execute(f"SELECT DISTINCT {k} v FROM lots WHERE {w} AND {k} IS NOT NULL ORDER BY 1", a)]
                 for k in ("body", "source", "grade", "color")}
-        by_c = {r[0]: r[1] for r in con.execute("SELECT country, count(*) FROM lots WHERE active=1 AND kind!='sold' GROUP BY 1")}
-        fresh = con.execute(f"SELECT count(*) FROM lots WHERE {w} AND added_at>=?", [*a, time.time() - 86400]).fetchone()[0]
+        by_c = {r["country"]: r["n"] for r in con.execute("SELECT country, count(*) n FROM lots WHERE active=1 AND kind!='sold' GROUP BY 1")}
+        fresh = con.execute(f"SELECT count(*) n FROM lots WHERE {w} AND added_at>=%s", [*a, time.time() - 86400]).fetchone()["n"]
     brands = defaultdict(dict)
     for m in models:
         brands[m["brand"]][m["model"]] = m["n"]
@@ -196,10 +229,10 @@ def suggest(q: str = Query("", max_length=60)):
 def stats(request: Request, sort: str = "auction_late"):
     q = dict(request.query_params)
     w, a = where(q, ("sold",))
-    w += " AND auction_date>=?"
-    a.append((date.today() - timedelta(days=92)).isoformat())
+    w += " AND auction_date>=%s"
+    a.append(date.today() - timedelta(days=92))
     with db.connect() as con:
-        s = con.execute(f"SELECT count(*) n, avg(sold_price) avg, min(sold_price) min, max(sold_price) max, avg(total_rub) total FROM lots WHERE {w}", a).fetchone()
+        s = con.execute(f"SELECT count(*) n, avg(sold_price) avg, min(sold_price) min, max(sold_price) max, avg(total_rub)::float8 total FROM lots WHERE {w}", a).fetchone()
         rows = con.execute(f"SELECT {','.join(CARD)} FROM lots WHERE {w} ORDER BY {SORT.get(sort, SORT['auction_late'])}, id LIMIT 60", a).fetchall()
     return {"summary": dict(s), "lots": [card(x) for x in rows]}
 
@@ -270,8 +303,8 @@ def order(o: Order, request: Request, bg: BackgroundTasks):
         raise HTTPException(429, "Слишком много заявок подряд. Позвоните нам, пожалуйста")
     ts = db.now()
     with db.connect() as con:
-        oid = con.execute("INSERT INTO orders(at,name,phone,comment,kind,lot_id,page,consent_at) VALUES(?,?,?,?,?,?,?,?)",
-                          (ts, o.name.strip(), o.phone.strip(), o.comment.strip(), o.kind, o.lot_id, o.page, ts)).lastrowid
+        oid = con.execute("INSERT INTO orders(at,name,phone,comment,kind,lot_id,page,consent_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                          (ts, o.name.strip(), o.phone.strip(), o.comment.strip(), o.kind, o.lot_id, o.page, ts)).fetchone()["id"]
     bg.add_task(notify.send, oid, o.model_dump())
     return {"ok": True}
 
@@ -289,7 +322,7 @@ def admin_summary():
     with db.connect() as con:
         return {"orders": [dict(r) for r in con.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 500")],
                 "sources": [dict(r) for r in con.execute(
-                    "SELECT source, count(*) n, sum(active) active, sum(total_rub IS NULL) no_price, max(updated_at) updated FROM lots GROUP BY 1")],
+                    "SELECT source, count(*) n, sum(active) active, count(*) FILTER (WHERE total_rub IS NULL) no_price, max(updated_at) updated FROM lots GROUP BY 1")],
                 "costs": db.costs(con), "rates": db.rates(con)}
 
 
@@ -301,7 +334,7 @@ class OrderPatch(BaseModel):
 @app.patch("/api/admin/orders/{oid}", dependencies=[Depends(admin)])
 def admin_order(oid: int, p: OrderPatch):
     with db.connect() as con:
-        if not con.execute("UPDATE orders SET status=?, note=? WHERE id=?", (p.status, p.note, oid)).rowcount:
+        if not con.execute("UPDATE orders SET status=%s, note=%s WHERE id=%s", (p.status, p.note, oid)).rowcount:
             raise HTTPException(404)
     return {"ok": True}
 
@@ -309,7 +342,7 @@ def admin_order(oid: int, p: OrderPatch):
 @app.delete("/api/admin/orders/{oid}", dependencies=[Depends(admin)])
 def admin_order_delete(oid: int):
     with db.connect() as con:
-        con.execute("DELETE FROM orders WHERE id=?", (oid,))
+        con.execute("DELETE FROM orders WHERE id=%s", (oid,))
     return {"ok": True}
 
 
@@ -318,7 +351,9 @@ def admin_import(file: UploadFile, source: str = Query(max_length=30), partial: 
     try:
         rows = importer.parse(file.file.read(), file.filename or "")
         with db.connect() as con:
-            return importer.run(con, rows, source, partial)
+            res = importer.run(con, rows, source, partial)
+        meta_cache.clear()
+        return res
     except (ValueError, UnicodeDecodeError) as e:
         raise HTTPException(422, f"Файл не загружен: {e}")
 
@@ -423,7 +458,7 @@ def car(lot_id: str, request: Request):
 def cars(page: int = Query(1, ge=1, le=10000)):
     """Простой список ссылок для поисковых роботов."""
     with db.connect() as con:
-        rows = con.execute("SELECT id,brand,model,year,total_rub FROM lots WHERE active=1 AND kind!='sold' ORDER BY added_at DESC,id LIMIT 61 OFFSET ?",
+        rows = con.execute("SELECT id,brand,model,year,total_rub FROM lots WHERE active=1 AND kind!='sold' ORDER BY added_at DESC,id LIMIT 61 OFFSET %s",
                            ((page - 1) * 60,)).fetchall()
     items = "".join(f'<li><a href="/cars/{esc(r["id"])}">{esc(r["brand"])} {esc(r["model"])} {r["year"]}</a>, {rub(r["total_rub"])}</li>' for r in rows[:60])
     nav = (f'<a href="/cars?{urlencode({"page": page - 1})}">Назад</a> ' if page > 1 else "") + (

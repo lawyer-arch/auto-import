@@ -64,7 +64,6 @@ if __name__ == "__main__":
     db.init()
     with db.connect() as con:
         if "--clear" in sys.argv:
-            con.execute("DELETE FROM price_history WHERE lot_id IN (SELECT id FROM lots WHERE source='demo')")
             print("удалено:", con.execute("DELETE FROM lots WHERE source='demo'").rowcount)
         else:
             rows = generate(int(sys.argv[1]) if len(sys.argv) > 1 else 1500)
@@ -72,4 +71,5 @@ if __name__ == "__main__":
             # первая загрузка с ценой выше у части машин, чтобы была видна история снижения
             importer.run(con, [x | ({"price": x["price"] * 1.07} if r.random() < .15 else {}) for x in rows], "demo")
             print(importer.run(con, rows, "demo"))
-            con.execute("UPDATE lots SET added_at = added_at - abs(random()) % 2592000 WHERE source='demo'")
+            con.execute("UPDATE lots SET added_at = added_at - floor(random()*2592000)::bigint WHERE source='demo'")
+    db.close()
