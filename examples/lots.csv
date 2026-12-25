@@ -1,0 +1,4 @@
+id;country;brand;model;trim;year;month;mileage_km;price;engine_cc;power_hp;fuel;transmission;drive;body;seats;color;owners;no_accident;options;images;url;kind;auction;auction_date;lot_number;grade;sold_price
+A1;korea;Kia;Sportage;Prestige;2023;4;31000;25500000;1598;180;petrol;dct;awd;suv;5;белый;1;да;acc|hud;https://example.com/1.jpg|https://example.com/2.jpg;https://example.com/a1;offer;;;;;
+A2;china;Zeekr;001;;2025;2;8000;210000;;544;electric;single;awd;wagon;5;серый;0;да;sunroof;;;offer;;;;;
+A3;japan;Honda;Freed;G;2022;6;40000;900000;1496;131;petrol;cvt;fwd;minivan;6;синий;;;;;;auction;Tokyo;2027-01-12;1234;4;

@@ -1,0 +1,15 @@
+{
+ "brand": "Ваш Бренд Авто",
+ "tagline": "Автомобили из Азии, США, ОАЭ и Европы с понятной ценой",
+ "demo": true,
+ "phone": "+7 000 000-00-00",
+ "phone2": "",
+ "email": "info@example.ru",
+ "offices": ["г. Ваш город, ул. Примерная, 1"],
+ "legal": {"name": "ООО «Ваша компания»", "inn": "0000000000", "ogrn": "0000000000000"},
+ "manager": {"name": "Имя менеджера", "role": "ответит лично"},
+ "since": 2026,
+ "social": {"max": "", "telegram": "", "whatsapp": "", "vk": ""},
+ "reviews": [],
+ "services": {"parts": true, "tradein": true, "russia": true}
+}

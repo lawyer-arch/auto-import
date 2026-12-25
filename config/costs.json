@@ -1,0 +1,16 @@
+{
+ "_about": "ПРИМЕРНЫЕ значения. Замените своими тарифами: здесь или в админке.",
+ "commission_rub": 60000,
+ "broker_rub": 45000,
+ "docs_rub": 40000,
+ "prep_rub": 15000,
+ "insurance_pct": 0.3,
+ "countries": {
+  "china":  {"name": "Китай",  "currency": "CNY", "local": 12000,   "freight_rub": 90000,  "bank_pct": 2},
+  "korea":  {"name": "Корея",  "currency": "KRW", "local": 1500000, "freight_rub": 80000,  "bank_pct": 2},
+  "japan":  {"name": "Япония", "currency": "JPY", "local": 110000,  "freight_rub": 70000,  "bank_pct": 2, "sanction_extra_rub": 180000},
+  "usa":    {"name": "США",    "currency": "USD", "local": 1500,    "freight_rub": 350000, "bank_pct": 3},
+  "uae":    {"name": "ОАЭ",    "currency": "AED", "local": 4000,    "freight_rub": 300000, "bank_pct": 3},
+  "europe": {"name": "Европа", "currency": "EUR", "local": 1200,    "freight_rub": 280000, "bank_pct": 3}
+ }
+}
